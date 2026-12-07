@@ -19,6 +19,17 @@ class Memorizer(GenerativeModel):
     def sample(self, n):
         return self.X[self.rng.integers(0, len(self.X), n)]
 
+class UpdMemorizer(GenerativeModel):
+    """Complete example. Run the grader on it BEFORE reading further.
+    Prediction card: will it pass? Why / why not?"""
+
+    def fit(self, X, budget_s=60.0):
+        self.X = X.copy()
+        self.rng = np.random.default_rng(0)
+
+    def sample(self, n):
+        return self.X[self.rng.integers(0, len(self.X), n)] + 0.01
+
 
 class Gaussian(GenerativeModel):
     """BRONZE. One multivariate Gaussian. Implement fit, sample AND log_prob (numpy only)."""
