@@ -19,29 +19,27 @@ class Memorizer(GenerativeModel):
     def sample(self, n):
         return self.X[self.rng.integers(0, len(self.X), n)]
 
-class UpdMemorizer(GenerativeModel):
-    """Complete example. Run the grader on it BEFORE reading further.
-    Prediction card: will it pass? Why / why not?"""
-
-    def fit(self, X, budget_s=60.0):
-        self.X = X.copy()
-        self.rng = np.random.default_rng(0)
-
-    def sample(self, n):
-        return self.X[self.rng.integers(0, len(self.X), n)] + 0.01
-
 
 class Gaussian(GenerativeModel):
-    """BRONZE. One multivariate Gaussian. Implement fit, sample AND log_prob (numpy only)."""
-
     def fit(self, X, budget_s=60.0):
-        raise NotImplementedError
+        self.rng = np.random.default_rng(0)
+        self.mu = X.mean(0)
+        self.cov = np.cov(X, rowvar=False)
+        self.L = np.linalg.cholesky(self.cov)
 
     def sample(self, n):
-        raise NotImplementedError
+        return self.mu + self.rng.normal(0, 1, size=(n, 2)) @ self.L.T
 
     def log_prob(self, X):
-        raise NotImplementedError
+        delta = X - self.mu
+        z = np.linalg.solve(self.L, delta.T)
+
+        quadratic = np.sum(z ** 2, axis=0)
+
+        log_det = 2 * np.sum(np.log(np.diag(self.L)))
+
+        return -0.5 * quadratic - 0.5 * log_det - 0.5 * self.mu.size * np.log(2 * np.pi)
+
 
 
 class Mixture(GenerativeModel):
