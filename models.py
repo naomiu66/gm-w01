@@ -4,6 +4,10 @@ Agents are allowed and expected. You will be asked to explain, predict and
 change any line of this file in a spot check, with no agent.
 """
 import numpy as np
+import torch
+import torch.nn as nn
+import time
+from sklearn.mixture import GaussianMixture
 
 from genmodel import GenerativeModel
 
@@ -43,34 +47,124 @@ class Gaussian(GenerativeModel):
 
 
 class Mixture(GenerativeModel):
-    """SILVER. Mixture of K Gaussians. sklearn is allowed; your own EM earns respect, not points.
-    You choose K. The grader uses datasets you have never seen. How will you choose K then?"""
-
     def fit(self, X, budget_s=60.0):
-        raise NotImplementedError
+        candidates = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48]
+
+        bic = np.zeros(len(candidates))
+
+        for i, K in enumerate(candidates):
+            bic[i] = GaussianMixture(K).fit(X).bic(X)
+
+        self.K = candidates[np.argmin(bic)]
+        self.g = GaussianMixture(self.K, covariance_type="full", random_state=0).fit(X)
 
     def sample(self, n):
-        raise NotImplementedError
+        X, _ = self.g.sample(n)
+        return X[np.random.default_rng(0).permutation(n)]
 
     def log_prob(self, X):
-        raise NotImplementedError
+        return self.g.score_samples(X)
+
+def make_grid(X, B, pad_frac=0.1):
+    # TODO: return lo (2,), hi (2,), w (2,) : a box around the data padded by pad_frac of its range,
+    #       split into B equal bins per axis (w = bin width per axis)
+    X_min = X.min(axis=0)
+    X_max = X.max(axis=0)
+    data_range = (X_max - X_min)
+    lo = X_min - pad_frac * data_range
+    hi = X_max + pad_frac * data_range
+    w = (hi - lo) / B
+    return lo, hi, w
 
 
+def tokenize(X, lo, w, B):
+    # TODO: (n, 2) int tokens in [0, B-1]  (clip points that fall outside)
+    tokens = np.floor((X - lo) / w).astype(int)
+    return np.clip(tokens, 0, B - 1)
 class TwoTokenGPT(GenerativeModel):
-    """GOLD. A neural autoregressive model, the same idea as GPT, with a sequence of length 2.
+    B = 64
+    STEPS = 1500
 
-    1. Discretize each coordinate into B bins  ->  a point becomes two tokens (t1, t2).
-    2. Model p(t1) and p(t2 | t1) with a small PyTorch network trained with cross-entropy.
-    3. sample: draw t1, then t2 | t1, then a uniform position inside the chosen cell.
-    4. log_prob must be a density over continuous R^2, not a probability of a token.
-       The grader checks that it integrates to 1.
-    """
+    def _feat(self, tok):
+        # tok: LongTensor (n,) with values in 0..B (B = START). Return (n, F) float features.
+        # TODO: start with one-hot: nn.functional.one_hot(tok, self.B + 1).float()
+        return nn.functional.one_hot(tok, self.B + 1).float()
 
     def fit(self, X, budget_s=60.0):
-        raise NotImplementedError
+        torch.manual_seed(0)
+        B = self.B
+        self.lo, self.hi, self.w = make_grid(X, B)
+        T = torch.tensor(tokenize(X, self.lo, self.w, B))
+        t1, t2 = T[:, 0], T[:, 1]
+        start = torch.full_like(t1, B)
+        inp, tgt = torch.cat([start, t1]), torch.cat([t1, t2])        # teacher forcing pairs
+        in_dim = self._feat(torch.tensor([0])).shape[1]
+        # TODO: self.net = an MLP  in_dim -> 128 -> 128 -> B  (ReLU)
+        # TODO: Adam; for STEPS steps: random mini-batch of 512 pairs, cross-entropy, backward, step;
+        #       stop early if you've used 80% of budget_s
+        self.rng = np.random.default_rng(0)
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, 128),
+            nn.ReLU(),
+            nn.Linear(128, 128),
+            nn.ReLU(),
+            nn.Linear(128, B)
+        )
+
+        optimizer = torch.optim.Adam(self.net.parameters())
+        self.losses = []
+
+        start_time = time.perf_counter()
+        time_limit = 0.8 * budget_s
+
+        for step in range(self.STEPS):
+            if time.perf_counter() - start_time >= time_limit:
+              break
+            batch_size = min(512, len(inp))
+            indices = self.rng.choice(len(inp), batch_size, replace=False)
+
+            optimizer.zero_grad()
+            logits = self.net(self._feat(inp[indices]))
+            loss = nn.functional.cross_entropy(logits, tgt[indices])
+            loss.backward()
+            optimizer.step()
+
+            self.losses.append(loss.item())
+
+    def _probs(self, prev_tokens):
+        # (n,) previous tokens -> (n, B) next-token probabilities
+        with torch.no_grad():
+            return torch.softmax(self.net(self._feat(torch.as_tensor(prev_tokens))), -1).numpy()
 
     def sample(self, n):
-        raise NotImplementedError
+        p1 = self._probs([self.B])[0]
+        t1 = self.rng.choice(self.B, n, p=p1)
+
+        p2 = self._probs(t1)
+
+        cdf2 = np.cumsum(p2, axis=1)
+        u2 = self.rng.uniform(0, 1, size=n)
+        t2 = np.sum(u2[:, None] >= cdf2, axis=1)
+
+        T = np.column_stack([t1, t2])
+
+        U = self.rng.uniform(0, 1, size=(n, 2))
+        return self.lo + self.w * (T + U)
 
     def log_prob(self, X):
-        raise NotImplementedError
+        # TODO: log P(t1) + log P(t2|t1) - log(cell area); -inf outside the grid
+        inside = np.all((X >= self.lo) & (X < self.hi), axis=1)
+        
+        T = tokenize(X, self.lo, self.w, self.B)
+
+        t1, t2 = T[:, 0], T[:, 1]
+
+        p1 = self._probs([self.B])[0]
+        p2 = self._probs(t1)
+
+        log_p = np.log(p1[t1]) + np.log(p2[np.arange(len(t1)), t2])
+        log_p -= np.log(np.prod(self.w))
+
+        log_p[~inside] = -np.inf
+        return log_p
+
